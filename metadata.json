@@ -1,0 +1,8 @@
+{
+  "name": "AyilaAcademy Inc. - C. J.'s Family Chore Tracker and photo proof",
+  "description": "AyilaAcademy Inc. - C. J.'s Family Chore Tracker and photo proof",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

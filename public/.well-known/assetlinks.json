@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "net.ayilaacademy.choretracker",
+      "sha256_cert_fingerprints": [
+        "14:6D:E9:7D:0F:52:AB:FC:0E:65:42:3B:A2:38:4F:9E:C9:83:B2:76:A4:44:EE:29:9C:F3:9C:5A:F9:64:68:57"
+      ]
+    }
+  }
+]

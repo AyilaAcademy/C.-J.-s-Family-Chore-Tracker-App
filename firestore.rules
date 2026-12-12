@@ -1,0 +1,551 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Authentication & Validation Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // App Owner identity (strictly verified email) for owner-only app visitor analytics
+    function isAppOwner() {
+      return isVerifiedUser()
+        && request.auth.token.email.lower() == 'ashley70239@gmail.com';
+    }
+
+    // Strictly scoped ONLY to Ashley's own household — never grants access to other families
+    function isAyilaBootstrapAdmin(householdId) {
+      return isAppOwner()
+        && householdId == 'ayila-family-household';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteEmail(email) {
+      return email is string && email.size() >= 3 && email.size() <= 254 && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isHouseholdMember(householdId) {
+      return isVerifiedUser() && (
+        isAyilaBootstrapAdmin(householdId) ||
+        exists(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid))
+      );
+    }
+
+    function isHouseholdParent(householdId) {
+      return isVerifiedUser() && (
+        isAyilaBootstrapAdmin(householdId) || (
+          exists(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid)).data.role == 'parent'
+        )
+      );
+    }
+
+    // Entity Validators ("Anti-Update-Gap" Helpers)
+    function isValidHousehold(data) {
+      return data.keys().hasAll(['id', 'appName', 'ownerUid', 'clockTime', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'appName', 'householdName', 'ownerUid', 'ownerEmail', 'clockTime', 'updatedAt'])
+        && isValidId(data.id)
+        && data.appName is string && data.appName.size() >= 1 && data.appName.size() <= 120
+        && (!data.keys().hasAny(['householdName']) || (data.householdName is string && data.householdName.size() >= 1 && data.householdName.size() <= 100))
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && (!data.keys().hasAny(['ownerEmail']) || (data.ownerEmail is string && data.ownerEmail.size() <= 254))
+        && data.clockTime is string && data.clockTime.size() >= 4 && data.clockTime.size() <= 16
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidMember(data, memberId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'linkedProfileId', 'joinedAt'])
+        && data.uid == memberId
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role is string && data.role in ['parent', 'child'] && data.role.size() <= 20
+        && (!data.keys().hasAny(['linkedProfileId']) || isValidId(data.linkedProfileId))
+        && data.joinedAt is string && data.joinedAt.size() >= 1 && data.joinedAt.size() <= 64;
+    }
+
+    function isValidInvite(data, inviteId) {
+      return data.keys().hasAll(['email', 'role', 'addedByUid', 'createdAt'])
+        && data.keys().hasOnly(['email', 'role', 'linkedProfileId', 'addedByUid', 'createdAt'])
+        && data.email == inviteId
+        && isValidInviteEmail(data.email)
+        && data.role is string && data.role in ['parent', 'child'] && data.role.size() <= 20
+        && (!data.keys().hasAny(['linkedProfileId']) || isValidId(data.linkedProfileId))
+        && data.addedByUid is string && data.addedByUid.size() >= 1 && data.addedByUid.size() <= 128
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64;
+    }
+
+    function isValidInviteDirectoryEntry(data, inviteEmail) {
+      return data.keys().hasAll(['email', 'householdId', 'role', 'addedByUid', 'createdAt'])
+        && data.keys().hasOnly(['email', 'householdId', 'householdName', 'role', 'linkedProfileId', 'addedByUid', 'createdAt'])
+        && data.email == inviteEmail
+        && isValidInviteEmail(data.email)
+        && isValidId(data.householdId)
+        && (!data.keys().hasAny(['householdName']) || (data.householdName is string && data.householdName.size() >= 1 && data.householdName.size() <= 100))
+        && data.role is string && data.role in ['parent', 'child'] && data.role.size() <= 20
+        && (!data.keys().hasAny(['linkedProfileId']) || isValidId(data.linkedProfileId))
+        && data.addedByUid is string && data.addedByUid.size() >= 1 && data.addedByUid.size() <= 128
+        && data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 64;
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasAll(['id', 'name', 'role', 'points', 'balance', 'streakDays'])
+        && data.keys().hasOnly([
+          'id', 'name', 'role', 'avatar', 'color', 'points', 'balance',
+          'streakDays', 'isGuest', 'age', 'targetCarId', 'weeklyAllowance',
+          'allowanceEnabled', 'lastCashOutDate', 'pin', 'notifyOnSubmission',
+          'waterGlassesDate', 'waterGlassesSlots'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.role is string && data.role in ['parent', 'child'] && data.role.size() <= 20
+        && data.points is int && data.points >= 0 && data.points <= 1000000
+        && data.balance is number && data.balance >= 0 && data.balance <= 100000
+        && data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 10000
+        && (!data.keys().hasAny(['avatar']) || (data.avatar is string && data.avatar.size() <= 32))
+        && (!data.keys().hasAny(['color']) || (data.color is string && data.color.size() <= 32))
+        && (!data.keys().hasAny(['isGuest']) || data.isGuest is bool)
+        && (!data.keys().hasAny(['age']) || (data.age is int && data.age >= 0 && data.age <= 120))
+        && (!data.keys().hasAny(['targetCarId']) || (data.targetCarId is string && data.targetCarId.size() <= 80))
+        && (!data.keys().hasAny(['weeklyAllowance']) || (data.weeklyAllowance is number && data.weeklyAllowance >= 0 && data.weeklyAllowance <= 10000))
+        && (!data.keys().hasAny(['allowanceEnabled']) || data.allowanceEnabled is bool)
+        && (!data.keys().hasAny(['lastCashOutDate']) || (data.lastCashOutDate is string && data.lastCashOutDate.size() <= 64))
+        && (!data.keys().hasAny(['pin']) || (data.pin is string && data.pin.size() <= 16))
+        && (!data.keys().hasAny(['notifyOnSubmission']) || data.notifyOnSubmission is bool)
+        && (!data.keys().hasAny(['waterGlassesDate']) || (data.waterGlassesDate is string && data.waterGlassesDate.size() <= 16))
+        && (!data.keys().hasAny(['waterGlassesSlots']) || (data.waterGlassesSlots is string && data.waterGlassesSlots.size() <= 200));
+    }
+
+    function isValidChore(data) {
+      return data.keys().hasAll(['id', 'title', 'category', 'points', 'rewardAmount', 'requiresPhoto', 'status', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'category', 'assignedToProfileId',
+          'points', 'rewardAmount', 'frequency', 'requiresPhoto', 'status',
+          'dueTimeText', 'scheduledClockTime', 'ageGroup', 'minAge',
+          'completedTimes', 'completedWithoutPhoto', 'submittedByUid',
+          'submittedAt', 'submittedByProfileId', 'submissionNotes',
+          'submissionStatus', 'currentProofId', 'currentPhotoUrl',
+          'reviewNotes', 'reviewedAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!data.keys().hasAny(['description']) || (data.description is string && data.description.size() <= 500))
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && (!data.keys().hasAny(['assignedToProfileId']) || (data.assignedToProfileId is string && data.assignedToProfileId.size() <= 128))
+        && data.points is int && data.points >= 0 && data.points <= 10000
+        && data.rewardAmount is number && data.rewardAmount >= 0 && data.rewardAmount <= 1000
+        && (!data.keys().hasAny(['frequency']) || (data.frequency is string && data.frequency.size() <= 32))
+        && data.requiresPhoto is bool
+        && data.status is string && data.status in ['todo', 'pending_approval', 'completed', 'needs_redo'] && data.status.size() <= 32
+        && (!data.keys().hasAny(['dueTimeText']) || (data.dueTimeText is string && data.dueTimeText.size() <= 64))
+        && (!data.keys().hasAny(['scheduledClockTime']) || (data.scheduledClockTime is string && data.scheduledClockTime.size() <= 16))
+        && (!data.keys().hasAny(['ageGroup']) || (data.ageGroup is string && data.ageGroup.size() <= 32))
+        && (!data.keys().hasAny(['minAge']) || (data.minAge is int && data.minAge >= 0 && data.minAge <= 100))
+        && (!data.keys().hasAny(['completedTimes']) || (data.completedTimes is int && data.completedTimes >= 0 && data.completedTimes <= 100000))
+        && (!data.keys().hasAny(['completedWithoutPhoto']) || data.completedWithoutPhoto is bool)
+        && (!data.keys().hasAny(['submittedByUid']) || (data.submittedByUid is string && data.submittedByUid.size() <= 128))
+        && (!data.keys().hasAny(['submittedAt']) || (data.submittedAt is string && data.submittedAt.size() <= 64))
+        && (!data.keys().hasAny(['submittedByProfileId']) || (data.submittedByProfileId is string && data.submittedByProfileId.size() <= 128))
+        && (!data.keys().hasAny(['submissionNotes']) || (data.submissionNotes is string && data.submissionNotes.size() <= 500))
+        && (!data.keys().hasAny(['submissionStatus']) || (data.submissionStatus is string && data.submissionStatus in ['none', 'pending', 'approved', 'rejected'] && data.submissionStatus.size() <= 24))
+        && (!data.keys().hasAny(['currentProofId']) || (data.currentProofId is string && data.currentProofId.size() <= 128))
+        && (!data.keys().hasAny(['currentPhotoUrl']) || (data.currentPhotoUrl is string && data.currentPhotoUrl.size() <= 350000))
+        && (!data.keys().hasAny(['reviewNotes']) || (data.reviewNotes is string && data.reviewNotes.size() <= 500))
+        && (!data.keys().hasAny(['reviewedAt']) || (data.reviewedAt is string && data.reviewedAt.size() <= 64))
+        && data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidPhotoProof(data) {
+      return data.keys().hasAll(['id', 'choreId', 'choreTitle', 'profileId', 'profileName', 'photoUrl', 'submittedAt', 'submittedByUid', 'status'])
+        && data.keys().hasOnly([
+          'id', 'choreId', 'choreTitle', 'category', 'profileId', 'profileName',
+          'photoUrl', 'notes', 'submittedAt', 'submittedByUid', 'status',
+          'reviewedAt', 'reviewFeedback', 'pointsEarned'
+        ])
+        && isValidId(data.id)
+        && data.choreId is string && data.choreId.size() >= 1 && data.choreId.size() <= 128
+        && data.choreTitle is string && data.choreTitle.size() >= 1 && data.choreTitle.size() <= 160
+        && (!data.keys().hasAny(['category']) || (data.category is string && data.category.size() <= 40))
+        && data.profileId is string && data.profileId.size() >= 1 && data.profileId.size() <= 128
+        && data.profileName is string && data.profileName.size() >= 1 && data.profileName.size() <= 80
+        && data.photoUrl is string && data.photoUrl.size() >= 10 && data.photoUrl.size() <= 350000
+        && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 500))
+        && data.submittedAt is string && data.submittedAt.size() >= 1 && data.submittedAt.size() <= 64
+        && data.submittedByUid is string && data.submittedByUid.size() >= 1 && data.submittedByUid.size() <= 128
+        && data.status is string && data.status in ['pending', 'approved', 'rejected'] && data.status.size() <= 24
+        && (!data.keys().hasAny(['reviewedAt']) || (data.reviewedAt is string && data.reviewedAt.size() <= 64))
+        && (!data.keys().hasAny(['reviewFeedback']) || (data.reviewFeedback is string && data.reviewFeedback.size() <= 500))
+        && (!data.keys().hasAny(['pointsEarned']) || (data.pointsEarned is int && data.pointsEarned >= 0 && data.pointsEarned <= 10000));
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['id', 'recipientProfileId', 'senderProfileName', 'message', 'timestamp', 'read', 'type', 'createdByUid'])
+        && data.keys().hasOnly([
+          'id', 'recipientProfileId', 'senderProfileName', 'choreTitle',
+          'choreId', 'proofId', 'message', 'photoUrl', 'timestamp',
+          'read', 'type', 'createdByUid'
+        ])
+        && isValidId(data.id)
+        && data.recipientProfileId is string && data.recipientProfileId.size() >= 1 && data.recipientProfileId.size() <= 128
+        && data.senderProfileName is string && data.senderProfileName.size() >= 1 && data.senderProfileName.size() <= 80
+        && (!data.keys().hasAny(['choreTitle']) || (data.choreTitle is string && data.choreTitle.size() <= 160))
+        && (!data.keys().hasAny(['choreId']) || (data.choreId is string && data.choreId.size() <= 128))
+        && (!data.keys().hasAny(['proofId']) || (data.proofId is string && data.proofId.size() <= 128))
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && (!data.keys().hasAny(['photoUrl']) || (data.photoUrl is string && data.photoUrl.size() <= 350000))
+        && data.timestamp is string && data.timestamp.size() >= 1 && data.timestamp.size() <= 64
+        && data.read is bool
+        && data.type is string && data.type in ['chore_submitted', 'chore_approved', 'chore_rejected', 'reward_redeemed', 'points_awarded'] && data.type.size() <= 32
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128;
+    }
+
+    function isValidReward(data) {
+      return data.keys().hasAll(['id', 'title', 'pointCost', 'assignedToProfileId', 'claimedCount'])
+        && data.keys().hasOnly([
+          'id', 'title', 'description', 'pointCost', 'assignedToProfileId',
+          'icon', 'claimedCount', 'lastClaimedAt', 'category'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!data.keys().hasAny(['description']) || (data.description is string && data.description.size() <= 500))
+        && data.pointCost is int && data.pointCost >= 0 && data.pointCost <= 100000
+        && data.assignedToProfileId is string && data.assignedToProfileId.size() >= 1 && data.assignedToProfileId.size() <= 128
+        && (!data.keys().hasAny(['icon']) || (data.icon is string && data.icon.size() <= 40))
+        && data.claimedCount is int && data.claimedCount >= 0 && data.claimedCount <= 100000
+        && (!data.keys().hasAny(['lastClaimedAt']) || (data.lastClaimedAt is string && data.lastClaimedAt.size() <= 64))
+        && (!data.keys().hasAny(['category']) || (data.category is string && data.category.size() <= 64));
+    }
+
+    function isValidRewardCard(data) {
+      return data.keys().hasAll(['id', 'choreId', 'choreTitle', 'profileId', 'profileName', 'date', 'pointsEarned', 'status'])
+        && data.keys().hasOnly([
+          'id', 'choreId', 'choreTitle', 'profileId', 'profileName',
+          'date', 'timeCompleted', 'pointsEarned', 'rewardAmount',
+          'status', 'category', 'photoUrl', 'goldSealTier', 'notes'
+        ])
+        && isValidId(data.id)
+        && data.choreId is string && data.choreId.size() <= 128
+        && data.choreTitle is string && data.choreTitle.size() >= 1 && data.choreTitle.size() <= 160
+        && data.profileId is string && data.profileId.size() >= 1 && data.profileId.size() <= 128
+        && data.profileName is string && data.profileName.size() >= 1 && data.profileName.size() <= 80
+        && data.date is string && data.date.size() >= 4 && data.date.size() <= 32
+        && (!data.keys().hasAny(['timeCompleted']) || (data.timeCompleted is string && data.timeCompleted.size() <= 32))
+        && data.pointsEarned is int && data.pointsEarned >= 0 && data.pointsEarned <= 10000
+        && (!data.keys().hasAny(['rewardAmount']) || (data.rewardAmount is number && data.rewardAmount >= 0 && data.rewardAmount <= 1000))
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
+        && (!data.keys().hasAny(['category']) || (data.category is string && data.category.size() <= 40))
+        && (!data.keys().hasAny(['photoUrl']) || (data.photoUrl is string && data.photoUrl.size() <= 350000))
+        && (!data.keys().hasAny(['goldSealTier']) || (data.goldSealTier is string && data.goldSealTier.size() <= 64))
+        && (!data.keys().hasAny(['notes']) || (data.notes is string && data.notes.size() <= 500));
+    }
+
+    function isValidUserContact(data, userId) {
+      return data.keys().hasAll(['uid', 'householdId'])
+        && data.keys().hasOnly(['uid', 'notificationEmail', 'notificationPhone', 'householdId', 'role', 'linkedProfileId'])
+        && data.uid == userId
+        && isValidId(data.uid)
+        && isValidId(data.householdId)
+        && (!data.keys().hasAny(['role']) || (data.role is string && data.role in ['parent', 'child'] && data.role.size() <= 20))
+        && (!data.keys().hasAny(['linkedProfileId']) || isValidId(data.linkedProfileId))
+        && (!data.keys().hasAny(['notificationEmail']) || (data.notificationEmail is string && data.notificationEmail.size() <= 254))
+        && (!data.keys().hasAny(['notificationPhone']) || (data.notificationPhone is string && data.notificationPhone.size() <= 40));
+    }
+
+    function isValidAppVisitor(data, visitorId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'accountType', 'householdId', 'visitCount', 'firstVisitedAt', 'lastVisitedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'accountType', 'householdId', 'householdName', 'visitCount', 'firstVisitedAt', 'lastVisitedAt'])
+        && data.uid == visitorId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.email.lower() == request.auth.token.email.lower()
+        && data.accountType is string && data.accountType in ['adult', 'child'] && data.accountType.size() <= 20
+        && isValidId(data.householdId)
+        && (!data.keys().hasAny(['householdName']) || (data.householdName is string && data.householdName.size() >= 1 && data.householdName.size() <= 100))
+        && data.visitCount is int && data.visitCount >= 1 && data.visitCount <= 1000000
+        && data.firstVisitedAt is string && data.firstVisitedAt.size() >= 1 && data.firstVisitedAt.size() <= 64
+        && data.lastVisitedAt is string && data.lastVisitedAt.size() >= 1 && data.lastVisitedAt.size() <= 64;
+    }
+
+    // Isolated PII & Household Routing Store (Owner-Only)
+    match /users/{userId}/private/contact {
+      allow get: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+      allow create: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId && isValidUserContact(incoming(), userId);
+      allow update: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserContact(incoming(), userId)
+        && (!existing().keys().hasAny(['uid']) || incoming().uid == existing().uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'notificationEmail', 'notificationPhone', 'householdId', 'role', 'linkedProfileId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Owner-Only App Visitor Tracker (Visitors upsert their own visit record; ONLY verified app owner can list/view all)
+    match /appVisitors/{visitorId} {
+      allow get: if isValidId(visitorId) && isVerifiedUser() && (request.auth.uid == visitorId || isAppOwner());
+      allow list: if isAppOwner();
+      allow create: if isValidId(visitorId) && isVerifiedUser()
+        && request.auth.uid == visitorId
+        && isValidAppVisitor(incoming(), visitorId)
+        && incoming().visitCount == 1;
+      allow update: if isValidId(visitorId) && isVerifiedUser()
+        && request.auth.uid == visitorId
+        && isValidAppVisitor(incoming(), visitorId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().firstVisitedAt == existing().firstVisitedAt
+        && incoming().visitCount >= existing().visitCount
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'accountType', 'householdId', 'householdName', 'visitCount', 'lastVisitedAt']);
+      allow delete: if isValidId(visitorId) && isAppOwner();
+    }
+
+    // Single-Document Invite Directory (Routes invited family emails into their exact household; NO listing)
+    match /inviteDirectory/{inviteEmail} {
+      allow get: if isVerifiedUser() && isValidInviteEmail(inviteEmail) && (
+        request.auth.token.email.lower() == inviteEmail ||
+        (resource != null && isHouseholdParent(existing().householdId))
+      );
+      allow list: if false;
+      allow create: if isVerifiedUser() && isValidInviteEmail(inviteEmail)
+        && isValidInviteDirectoryEntry(incoming(), inviteEmail)
+        && isHouseholdParent(incoming().householdId)
+        && incoming().addedByUid == request.auth.uid;
+      allow update: if isVerifiedUser() && isValidInviteEmail(inviteEmail)
+        && isValidInviteDirectoryEntry(incoming(), inviteEmail)
+        && isHouseholdParent(existing().householdId)
+        && incoming().householdId == existing().householdId
+        && incoming().email == existing().email
+        && incoming().addedByUid == existing().addedByUid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'linkedProfileId', 'householdName']);
+      allow delete: if isVerifiedUser() && isValidInviteEmail(inviteEmail) && (
+        request.auth.token.email.lower() == inviteEmail ||
+        (resource != null && isHouseholdParent(existing().householdId))
+      );
+    }
+
+    // Root Individual Family Household Workspace
+    match /households/{householdId} {
+      allow get: if isValidId(householdId) && isHouseholdMember(householdId);
+      allow create: if isValidId(householdId) && isVerifiedUser()
+        && isValidHousehold(incoming())
+        && incoming().id == householdId
+        && incoming().ownerUid == request.auth.uid
+        && (
+          isAyilaBootstrapAdmin(householdId) ||
+          householdId == 'house_' + request.auth.uid
+        );
+      allow update: if isValidId(householdId) && isHouseholdMember(householdId)
+        && isValidHousehold(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clockTime', 'updatedAt', 'appName', 'householdName']);
+      allow delete: if false;
+
+      // Authorized Household Members
+      match /members/{memberId} {
+        allow get: if isValidId(householdId) && isValidId(memberId) && (isHouseholdMember(householdId) || (isVerifiedUser() && request.auth.uid == memberId));
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(memberId) && isVerifiedUser()
+          && isValidMember(incoming(), memberId)
+          && (
+            isAyilaBootstrapAdmin(householdId) ||
+            (
+              memberId == request.auth.uid &&
+              householdId == 'house_' + request.auth.uid &&
+              incoming().role in ['parent', 'child']
+            ) ||
+            (
+              memberId == request.auth.uid &&
+              exists(/databases/$(database)/documents/households/$(householdId)/invites/$(request.auth.token.email.lower())) &&
+              incoming().role == get(/databases/$(database)/documents/households/$(householdId)/invites/$(request.auth.token.email.lower())).data.role
+            )
+          );
+        allow update: if isValidId(householdId) && isValidId(memberId)
+          && isValidMember(incoming(), memberId)
+          && incoming().uid == existing().uid
+          && incoming().joinedAt == existing().joinedAt
+          && (
+            (
+              isHouseholdParent(householdId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'linkedProfileId'])
+            ) ||
+            (
+              isHouseholdMember(householdId) &&
+              memberId == request.auth.uid &&
+              incoming().role == existing().role &&
+              !existing().keys().hasAny(['linkedProfileId']) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['linkedProfileId'])
+            )
+          );
+        allow delete: if isValidId(householdId) && isValidId(memberId) && isHouseholdParent(householdId) && memberId != request.auth.uid;
+      }
+
+      // Authorized Email Invites for Family Phones
+      match /invites/{inviteId} {
+        allow get: if isValidId(householdId) && isValidInviteEmail(inviteId) && (
+          isHouseholdParent(householdId) ||
+          (isVerifiedUser() && request.auth.token.email.lower() == inviteId)
+        );
+        allow list: if isHouseholdParent(householdId);
+        allow create: if isValidId(householdId) && isValidInviteEmail(inviteId) && isHouseholdParent(householdId)
+          && isValidInvite(incoming(), inviteId)
+          && incoming().addedByUid == request.auth.uid;
+        allow update: if isValidId(householdId) && isValidInviteEmail(inviteId) && isHouseholdParent(householdId)
+          && isValidInvite(incoming(), inviteId)
+          && incoming().email == existing().email
+          && incoming().addedByUid == existing().addedByUid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'linkedProfileId']);
+        allow delete: if isValidId(householdId) && isValidInviteEmail(inviteId) && isHouseholdParent(householdId);
+      }
+
+      // Family Driver Profiles (Strictly scoped to this household; only parents may award points or change parent fields)
+      match /profiles/{profileId} {
+        allow get: if isValidId(householdId) && isValidId(profileId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(profileId)
+          && isValidProfile(incoming())
+          && incoming().id == profileId
+          && (
+            isHouseholdParent(householdId) ||
+            (
+              isHouseholdMember(householdId) &&
+              incoming().role == 'child' &&
+              incoming().points <= 100 &&
+              incoming().balance == 0
+            )
+          );
+        allow update: if isValidId(householdId) && isValidId(profileId)
+          && isValidProfile(incoming())
+          && incoming().id == existing().id
+          && (
+            (
+              isHouseholdParent(householdId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'role', 'avatar', 'color', 'points', 'balance', 'streakDays',
+                'isGuest', 'age', 'targetCarId', 'weeklyAllowance', 'allowanceEnabled',
+                'lastCashOutDate', 'pin', 'notifyOnSubmission', 'waterGlassesDate', 'waterGlassesSlots'
+              ])
+            ) ||
+            (
+              isHouseholdMember(householdId) &&
+              existing().role == 'child' &&
+              incoming().role == 'child' &&
+              incoming().points <= existing().points &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'avatar', 'color', 'targetCarId', 'points', 'waterGlassesDate', 'waterGlassesSlots'
+              ])
+            )
+          );
+        allow delete: if isValidId(householdId) && isValidId(profileId) && isHouseholdParent(householdId);
+      }
+
+      // Synchronized Chores (Children may submit proofs, but only parents may mark chores completed)
+      match /chores/{choreId} {
+        allow get: if isValidId(householdId) && isValidId(choreId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(choreId) && isHouseholdMember(householdId)
+          && isValidChore(incoming())
+          && incoming().id == choreId
+          && (incoming().status != 'completed' || isHouseholdParent(householdId));
+        allow update: if isValidId(householdId) && isValidId(choreId) && isHouseholdMember(householdId)
+          && isValidChore(incoming())
+          && incoming().id == existing().id
+          && (existing().status != 'completed' || isHouseholdParent(householdId))
+          && (incoming().status != 'completed' || isHouseholdParent(householdId))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'category', 'assignedToProfileId', 'points',
+            'rewardAmount', 'frequency', 'requiresPhoto', 'status', 'dueTimeText',
+            'scheduledClockTime', 'completedTimes', 'completedWithoutPhoto',
+            'submittedByUid', 'submittedAt', 'submittedByProfileId', 'submissionNotes',
+            'submissionStatus', 'currentProofId', 'currentPhotoUrl',
+            'reviewNotes', 'reviewedAt', 'updatedAt'
+          ]);
+        allow delete: if isValidId(householdId) && isValidId(choreId) && isHouseholdParent(householdId);
+      }
+
+      // Dedicated Photo Proofs Collection (Only parents may approve or reject submitted proofs)
+      match /proofs/{proofId} {
+        allow get: if isValidId(householdId) && isValidId(proofId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(proofId) && isHouseholdMember(householdId)
+          && isValidPhotoProof(incoming())
+          && incoming().id == proofId
+          && incoming().submittedByUid == request.auth.uid
+          && incoming().status == 'pending';
+        allow update: if isValidId(householdId) && isValidId(proofId) && isHouseholdParent(householdId)
+          && isValidPhotoProof(incoming())
+          && incoming().id == existing().id
+          && incoming().choreId == existing().choreId
+          && incoming().submittedByUid == existing().submittedByUid
+          && incoming().submittedAt == existing().submittedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedAt', 'reviewFeedback', 'pointsEarned']);
+        allow delete: if isValidId(householdId) && isValidId(proofId) && isHouseholdParent(householdId);
+      }
+
+      // Real-Time Household Notifications
+      match /notifications/{notificationId} {
+        allow get: if isValidId(householdId) && isValidId(notificationId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(notificationId) && isHouseholdMember(householdId)
+          && isValidNotification(incoming())
+          && incoming().id == notificationId
+          && incoming().createdByUid == request.auth.uid;
+        allow update: if isValidId(householdId) && isValidId(notificationId) && isHouseholdMember(householdId)
+          && isValidNotification(incoming())
+          && incoming().id == existing().id
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().timestamp == existing().timestamp
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if isValidId(householdId) && isValidId(notificationId) && isHouseholdMember(householdId);
+      }
+
+      // Rewards Store Catalog
+      match /rewards/{rewardId} {
+        allow get: if isValidId(householdId) && isValidId(rewardId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(rewardId) && isHouseholdMember(householdId)
+          && isValidReward(incoming())
+          && incoming().id == rewardId;
+        allow update: if isValidId(householdId) && isValidId(rewardId) && isHouseholdMember(householdId)
+          && isValidReward(incoming())
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'pointCost', 'claimedCount', 'lastClaimedAt', 'category']);
+        allow delete: if isValidId(householdId) && isValidId(rewardId) && isHouseholdParent(householdId);
+      }
+
+      // Concours Completion Reward Cards
+      match /rewardCards/{cardId} {
+        allow get: if isValidId(householdId) && isValidId(cardId) && isHouseholdMember(householdId);
+        allow list: if isHouseholdMember(householdId);
+        allow create: if isValidId(householdId) && isValidId(cardId) && isHouseholdMember(householdId)
+          && isValidRewardCard(incoming())
+          && incoming().id == cardId;
+        allow update: if isValidId(householdId) && isValidId(cardId) && isHouseholdMember(householdId)
+          && isValidRewardCard(incoming())
+          && incoming().id == existing().id
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'goldSealTier']);
+        allow delete: if isValidId(householdId) && isValidId(cardId) && isHouseholdMember(householdId);
+      }
+    }
+  }
+}
